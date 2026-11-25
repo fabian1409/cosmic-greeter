@@ -15,31 +15,39 @@ use cosmic_greeter_daemon::{BgSource, UserData};
 use cosmic_protocols::keyboard_layout::v1::client::zcosmic_keyboard_layout_v1::ZcosmicKeyboardLayoutV1;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::{Connection, Proxy};
 
 use crate::keyboard_layout_wayland;
 
-pub const MAX_WIDTH: f32 = 866.;
 pub const DEFAULT_MENU_ITEM_HEIGHT: f32 = 36.;
+
+/// Restart or shutdown waiting for confirmation, with the time it was asked.
+#[derive(Clone, Copy, Debug)]
+pub enum DialogPage {
+    Restart(Instant),
+    Shutdown(Instant),
+}
+
+impl DialogPage {
+    /// Time left before the action runs on its own, or `None` once it is due.
+    pub fn remaining(instant: Instant) -> Option<Duration> {
+        let elapsed = instant.elapsed();
+        let timeout = Duration::new(60, 0);
+        if elapsed < timeout {
+            Some(timeout - elapsed)
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ActiveLayout {
     pub layout: String,
     pub description: String,
     pub variant: String,
-}
-
-impl ActiveLayout {
-    pub fn name(&self) -> String {
-        let mut name = self.layout.clone();
-        if !self.variant.is_empty() {
-            name.push_str(" (");
-            name.push_str(&self.variant);
-            name.push(')');
-        }
-        name
-    }
 }
 
 pub struct Common<M> {
@@ -79,7 +87,7 @@ pub struct Common<M> {
 pub enum Message {
     CapsLock(bool),
     Focus(SurfaceId),
-    Key(Modifiers, Key, Option<SmolStr>),
+    Key(SurfaceId, Modifiers, Key, Option<SmolStr>),
     NetworkIcon(Option<&'static str>),
     OnScreenKeyboard,
     SubsurfaceOpened(SurfaceId),
@@ -264,7 +272,7 @@ impl<M: From<Message> + Send + 'static> Common<M> {
                     return widget::text_input::focus(text_input_id.clone());
                 }
             }
-            Message::Key(modifiers, key, text) => {
+            Message::Key(surface_id, modifiers, key, text) => {
                 // Uncaptured keys with only shift modifiers go to the password box
                 if !modifiers.logo()
                     && !modifiers.control()
@@ -277,12 +285,16 @@ impl<M: From<Message> + Send + 'static> Common<M> {
                         value.push_str(&text);
                     }
 
-                    if let Some(surface_id) = self.active_surface_id_opt
-                        && let Some(text_input_id) = self
-                            .surface_names
-                            .get(&surface_id)
-                            .and_then(|id| self.text_input_ids.get(id))
+                    // The key came from the surface that has keyboard focus, which
+                    // is not always the one whose input is focused (the window
+                    // Focused event can miss on multi-monitor setups). Focus the
+                    // input there, so Enter submits instead of being dropped.
+                    if let Some(text_input_id) = self
+                        .surface_names
+                        .get(&surface_id)
+                        .and_then(|id| self.text_input_ids.get(id))
                     {
+                        self.active_surface_id_opt = Some(surface_id);
                         return widget::text_input::focus(text_input_id.clone());
                     }
                 }
@@ -378,6 +390,15 @@ impl<M: From<Message> + Send + 'static> Common<M> {
         Task::none()
     }
 
+    /// Size of the full-screen subsurface the menu is drawn in.
+    pub fn subsurface_size(&self, subsurface_id: SurfaceId) -> Size {
+        self.subsurface_outputs
+            .get(&subsurface_id)
+            .and_then(|output| self.subsurface_rects.get(output))
+            .map(|rect| rect.size())
+            .unwrap_or(Size::new(1920.0, 1080.0))
+    }
+
     pub(crate) fn dropdown_blur_rects(&mut self, enable: bool) -> Task<M> {
         let mut ids = HashSet::new();
         for r in self.rectangles.keys() {
@@ -401,11 +422,13 @@ impl<M: From<Message> + Send + 'static> Common<M> {
                 let mut offset_rect = *rect;
                 offset_rect.x += x;
                 offset_rect.y += y;
+                // Blur behind the password pill
+                let r = crate::ui::PILL_RADIUS as u32;
                 let rad = CornerRadius {
-                    top_left: 16,
-                    top_right: 16,
-                    bottom_left: 16,
-                    bottom_right: 16,
+                    top_left: r,
+                    top_right: r,
+                    bottom_left: r,
+                    bottom_right: r,
                 };
                 let mut rects = rounded_rect_strips(offset_rect, rad);
                 if let Some(other_rect) = self.rectangles.get(&(id, true))
@@ -414,13 +437,10 @@ impl<M: From<Message> + Send + 'static> Common<M> {
                     let mut other = *other_rect;
                     other.x += x;
                     other.y += y;
-                    let rad = CornerRadius {
-                        top_left: 8,
-                        top_right: 8,
-                        bottom_left: 8,
-                        bottom_right: 8,
-                    };
-                    rects.append(&mut rounded_rect_strips(other, rad));
+                    rects.append(&mut rounded_rect_strips(
+                        other,
+                        blur_corners(crate::ui::popup_radius()),
+                    ));
                 }
 
                 return blur(id, Some(rects)).discard();
@@ -442,7 +462,7 @@ impl<M: From<Message> + Send + 'static> Common<M> {
                 text,
                 ..
             }) => match status {
-                event::Status::Ignored => Some(Message::Key(modifiers, key, text)),
+                event::Status::Ignored => Some(Message::Key(id, modifiers, key, text)),
                 event::Status::Captured => None,
             },
             iced::Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
@@ -524,5 +544,39 @@ impl<M> Common<M> {
             .into(),
             percent,
         ));
+    }
+}
+
+/// Blur region corners from iced corner radii (top-left, top-right,
+/// bottom-right, bottom-left).
+fn blur_corners(radius: [f32; 4]) -> CornerRadius {
+    let [top_left, top_right, bottom_right, bottom_left] = radius.map(|r| r.round() as u32);
+    CornerRadius {
+        top_left,
+        top_right,
+        bottom_left,
+        bottom_right,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DialogPage;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn blur_corners_follow_iced_radius_order() {
+        // iced orders radii top-left, top-right, bottom-right, bottom-left
+        let rad = super::blur_corners([1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(
+            (rad.top_left, rad.top_right, rad.bottom_right, rad.bottom_left),
+            (1, 2, 3, 4)
+        );
+    }
+
+    #[test]
+    fn dialog_remaining_counts_down() {
+        assert!(DialogPage::remaining(Instant::now()).unwrap() > Duration::from_secs(59));
+        assert!(DialogPage::remaining(Instant::now() - Duration::from_secs(61)).is_none());
     }
 }

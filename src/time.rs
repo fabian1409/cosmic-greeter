@@ -1,7 +1,6 @@
 use anyhow::bail;
 use async_fn_stream::StreamEmitter;
-use cosmic::widget::{column, text};
-use cosmic::{Element, Task, style};
+use cosmic::Task;
 use futures_util::StreamExt;
 use icu::datetime::input::DateTime;
 use icu::datetime::options::TimePrecision;
@@ -73,9 +72,11 @@ impl Time {
 
     pub fn format_date(&self) -> String {
         let prefs = DateTimeFormatterPreferences::from(&self.locale);
-        let dtf = DateTimeFormatter::try_new(prefs, fieldsets::MDE::long()).unwrap();
-        dtf.format(&DateTime::convert_from(self.now.datetime()))
-            .to_string()
+        let dtf = DateTimeFormatter::try_new(prefs, fieldsets::MDE::medium()).unwrap();
+        let date = dtf
+            .format(&DateTime::convert_from(self.now.datetime()))
+            .to_string();
+        strip_abbreviation_dots(&date)
     }
 
     pub fn format_time(&self, military_time: bool) -> String {
@@ -93,19 +94,30 @@ impl Time {
         dtf.format(&DateTime::convert_from(self.now.datetime()))
             .to_string()
     }
+}
 
-    pub fn date_time_widget<'a, M: 'a>(&self, military_time: bool) -> Element<'a, M> {
-        Element::from(
-            column::with_capacity(2)
-                .padding(16.)
-                .spacing(12.0)
-                .push(text::title2(self.format_date()).class(style::Text::Accent))
-                .push(
-                    text(self.format_time(military_time))
-                        .size(if military_time { 112. } else { 75. })
-                        .class(style::Text::Accent),
-                ),
-        )
+/// Removes the dots that end abbreviated names ("Mi., 25. Nov." → "Mi, 25. Nov").
+/// Dots after digits, such as German ordinal days, are kept.
+fn strip_abbreviation_dots(date: &str) -> String {
+    let mut out = String::with_capacity(date.len());
+    let mut prev = None;
+    for c in date.chars() {
+        if !(c == '.' && prev.is_some_and(char::is_alphabetic)) {
+            out.push(c);
+        }
+        prev = Some(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_abbreviation_dots;
+
+    #[test]
+    fn strips_dots_after_abbreviations_only() {
+        assert_eq!(strip_abbreviation_dots("Mi., 25. Nov."), "Mi, 25. Nov");
+        assert_eq!(strip_abbreviation_dots("Wed, Nov 25"), "Wed, Nov 25");
     }
 }
 

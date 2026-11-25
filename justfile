@@ -84,6 +84,22 @@ install: install-debian
 uninstall:
     rm {{start-dst}} {{bin-dst}} {{daemon-dst}} {{dbus-dst}} {{sysusers-dst}} {{tmpfiles-dst}}
 
+local-bin-dst := '/usr/local/bin' / name
+
+# /usr/local/bin comes before the packaged /usr/bin binary in PATH, so both the
+# login and lock screen use this build. Run as your user: it asks for sudo
+# only to install. Where /etc/pam.d/cosmic-greeter exists (e.g. Fedora), run
+# `just install-local ''` to keep the upstream PAM service.
+# Builds and installs the greeter to /usr/local/bin
+install-local features='pam-login-service': (build-release '--features' quote(features))
+    sudo install -Dm0755 {{bin-src}} {{local-bin-dst}}
+    @echo "Installed {{local-bin-dst}}. Log out and back in to use it."
+
+# Removes the /usr/local/bin greeter, falling back to the packaged one
+uninstall-local:
+    sudo rm {{local-bin-dst}}
+    @echo "Removed {{local-bin-dst}}. Log out and back in to use the packaged greeter."
+
 # Vendor dependencies locally
 vendor:
     #!/usr/bin/env sh

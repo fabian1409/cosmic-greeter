@@ -101,6 +101,9 @@ logind = ["cosmic-login1-zbus", "systemd"]
 systemd = ["tracing-journald"]
 networkmanager = ["cosmic-dbus-networkmanager"]
 upower = ["upower-zbus"]
+# Use the `login` PAM service for the lock screen instead of `cosmic-greeter`,
+# for distributions that do not ship /etc/pam.d/cosmic-greeter (e.g. Arch)
+pam-login-service = []
 
 [profile.dev.package.tiny-skia]
 opt-level = 2

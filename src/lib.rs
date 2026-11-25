@@ -22,3 +22,7 @@ mod networkmanager;
 mod upower;
 
 mod time;
+
+mod fprintd;
+
+mod ui;
